@@ -249,6 +249,21 @@ impl Agent {
         self.history.clear();
     }
 
+    /// Starts the agent from an earlier conversation. The messages are added to its history, after the system prompt, which is
+    /// written first when the history is empty (`turn` only writes it into an empty history, so seeding without it would leave
+    /// the agent with no system prompt). Only the most recent `max_history_messages` are kept, as in a live conversation.
+    /// Call it before the first `turn`.
+    pub fn seed_history(&mut self, earlier: Vec<ConversationMessage>) -> Result<()> {
+        if self.history.is_empty() {
+            let system_prompt = self.build_system_prompt()?;
+            self.history
+                .push(ConversationMessage::Chat(ChatMessage::system(system_prompt)));
+        }
+        self.history.extend(earlier);
+        self.trim_history();
+        Ok(())
+    }
+
     pub fn set_session_id(&mut self, id: Option<String>) {
         self.session_id = id;
     }
@@ -908,5 +923,106 @@ mod tests {
         assert_eq!(response, "classified");
         let seen = seen_models.lock();
         assert_eq!(seen.as_slice(), &["hint:fast".to_string()]);
+    }
+
+    fn plain_agent(max_history_messages: usize) -> Agent {
+        let provider = Box::new(MockProvider {
+            responses: Mutex::new(vec![]),
+        });
+        let memory_cfg = crate::config::MemoryConfig {
+            backend: "none".into(),
+            ..crate::config::MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> = Arc::from(
+            crate::memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
+                .expect("memory creation should succeed with valid config"),
+        );
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        Agent::builder()
+            .provider(provider)
+            .tools(vec![Box::new(MockTool)])
+            .memory(mem)
+            .observer(observer)
+            .tool_dispatcher(Box::new(XmlToolDispatcher))
+            .workspace_dir(std::path::PathBuf::from("/tmp"))
+            .config(crate::config::AgentConfig {
+                max_history_messages,
+                ..crate::config::AgentConfig::default()
+            })
+            .build()
+            .expect("agent builder should succeed with valid config")
+    }
+
+    fn chat(m: &ConversationMessage) -> (&str, &str) {
+        match m {
+            ConversationMessage::Chat(c) => (c.role.as_str(), c.content.as_str()),
+            _ => ("other", ""),
+        }
+    }
+
+    #[test]
+    fn seed_history_writes_the_system_prompt_first_and_then_the_earlier_messages() {
+        let mut agent = plain_agent(20);
+        agent
+            .seed_history(vec![
+                ConversationMessage::Chat(ChatMessage::user("Which lines are at risk?")),
+                ConversationMessage::Chat(ChatMessage::assistant("Apparel and Footwear.")),
+            ])
+            .unwrap();
+        let h = agent.history();
+        assert_eq!(h.len(), 3);
+        assert_eq!(chat(&h[0]).0, "system");
+        assert_eq!(chat(&h[1]), ("user", "Which lines are at risk?"));
+        assert_eq!(chat(&h[2]), ("assistant", "Apparel and Footwear."));
+    }
+
+    #[test]
+    fn seeding_again_does_not_add_a_second_system_prompt() {
+        let mut agent = plain_agent(20);
+        agent
+            .seed_history(vec![ConversationMessage::Chat(ChatMessage::user("one"))])
+            .unwrap();
+        agent
+            .seed_history(vec![ConversationMessage::Chat(ChatMessage::user("two"))])
+            .unwrap();
+        let systems = agent.history().iter().filter(|m| chat(m).0 == "system").count();
+        assert_eq!(systems, 1);
+        assert_eq!(agent.history().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_turn_after_seeding_comes_after_the_seeded_messages() {
+        let mut agent = plain_agent(20);
+        agent
+            .seed_history(vec![
+                ConversationMessage::Chat(ChatMessage::user("first question")),
+                ConversationMessage::Chat(ChatMessage::assistant("first answer")),
+            ])
+            .unwrap();
+        agent.turn("follow-up").await.unwrap();
+        let h = agent.history();
+        assert_eq!(chat(&h[0]).0, "system");
+        assert_eq!(chat(&h[1]), ("user", "first question"));
+        assert_eq!(chat(&h[2]), ("assistant", "first answer"));
+        // `turn` stamps the user message with the time, so the message is matched by its ending.
+        assert_eq!(chat(&h[3]).0, "user");
+        assert!(chat(&h[3]).1.ends_with("follow-up"));
+    }
+
+    #[test]
+    fn seeding_more_than_the_limit_keeps_the_system_prompt_and_the_most_recent_messages() {
+        let mut agent = plain_agent(2);
+        agent
+            .seed_history(
+                (0..5)
+                    .map(|i| ConversationMessage::Chat(ChatMessage::user(format!("m{i}"))))
+                    .collect(),
+            )
+            .unwrap();
+        let h = agent.history();
+        assert_eq!(h.len(), 3);
+        assert_eq!(chat(&h[0]).0, "system");
+        assert_eq!(chat(&h[1]), ("user", "m3"));
+        assert_eq!(chat(&h[2]), ("user", "m4"));
     }
 }
